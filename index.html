@@ -1,0 +1,749 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>2D Call-of-War Style Prototype</title>
+  <style>
+    body {
+      margin: 0;
+      background: #05070a;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      height: 100vh;
+      color: #fff;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      overflow: hidden;
+    }
+    canvas {
+      border: 2px solid #444;
+      background: #111821;
+      box-shadow: 0 0 30px rgba(0,0,0,0.7);
+    }
+    #ui-root {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-start;
+      padding-top: 10px;
+      color: #eee;
+      text-shadow: 0 0 4px #000;
+    }
+    #top-bar {
+      pointer-events: none;
+      font-size: 14px;
+      margin-bottom: 4px;
+    }
+    #center-message {
+      pointer-events: none;
+      margin-top: 8px;
+      font-size: 16px;
+      text-align: center;
+    }
+    #start-overlay {
+      position: fixed;
+      inset: 0;
+      background: radial-gradient(circle at center, rgba(10,15,25,0.95), rgba(0,0,0,0.98));
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+      z-index: 10;
+    }
+    #start-overlay h1 {
+      margin: 0;
+      font-size: 32px;
+      letter-spacing: 2px;
+      text-transform: uppercase;
+    }
+    #start-overlay p {
+      margin: 0;
+      max-width: 420px;
+      text-align: center;
+      font-size: 14px;
+      opacity: 0.85;
+    }
+    #start-overlay button {
+      pointer-events: auto;
+      padding: 10px 26px;
+      border-radius: 999px;
+      border: none;
+      background: linear-gradient(135deg, #00c853, #64dd17);
+      color: #020305;
+      font-weight: 600;
+      letter-spacing: 1px;
+      cursor: pointer;
+      text-transform: uppercase;
+      box-shadow: 0 0 18px rgba(0, 200, 83, 0.6);
+    }
+    #start-overlay button:hover {
+      filter: brightness(1.1);
+    }
+    #start-overlay small {
+      font-size: 12px;
+      opacity: 0.7;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game" width="960" height="600"></canvas>
+
+  <div id="ui-root">
+    <div id="top-bar"></div>
+    <div id="center-message"></div>
+  </div>
+
+  <div id="start-overlay">
+    <h1>CALL OF WAR: 2D PROTOTYPE</h1>
+    <p>
+      Top-down tactical shooter prototype.<br>
+      <b>WASD</b> to move · <b>Mouse</b> to aim · <b>Left click</b> to shoot ·
+      <b>1/2/3</b> to switch weapons · <b>R</b> to reload.
+    </p>
+    <button id="start-btn">Play</button>
+    <small>Survive enemy waves, use cover, and watch your ammo.</small>
+  </div>
+
+  <script>
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+    const W = canvas.width;
+    const H = canvas.height;
+
+    const topBar = document.getElementById("top-bar");
+    const centerMessage = document.getElementById("center-message");
+    const startOverlay = document.getElementById("start-overlay");
+    const startBtn = document.getElementById("start-btn");
+
+    // ---------- INPUT ----------
+    const keys = {};
+    const mouse = { x: W / 2, y: H / 2, down: false };
+
+    window.addEventListener("keydown", e => {
+      keys[e.key.toLowerCase()] = true;
+      if (e.key === " ") e.preventDefault();
+    });
+    window.addEventListener("keyup", e => keys[e.key.toLowerCase()] = false);
+
+    canvas.addEventListener("mousemove", e => {
+      const rect = canvas.getBoundingClientRect();
+      mouse.x = e.clientX - rect.left;
+      mouse.y = e.clientY - rect.top;
+    });
+    canvas.addEventListener("mousedown", () => mouse.down = true);
+    canvas.addEventListener("mouseup", () => mouse.down = false);
+
+    // ---------- UTIL ----------
+    function clamp(v, min, max) { return v < min ? min : v > max ? max : v; }
+    function randRange(a, b) { return a + Math.random() * (b - a); }
+    function distance(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+
+    function lineIntersectsRect(x1, y1, x2, y2, r) {
+      // simple line-rect intersection for LOS
+      const { x, y, w, h } = r;
+      const left = x, right = x + w, top = y, bottom = y + h;
+
+      function lineIntersectsLine(x1, y1, x2, y2, x3, y3, x4, y4) {
+        const den = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+        if (den === 0) return false;
+        const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / den;
+        const u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / den;
+        return t >= 0 && t <= 1 && u >= 0 && u <= 1;
+      }
+
+      return (
+        lineIntersectsLine(x1, y1, x2, y2, left, top, right, top) ||
+        lineIntersectsLine(x1, y1, x2, y2, right, top, right, bottom) ||
+        lineIntersectsLine(x1, y1, x2, y2, right, bottom, left, bottom) ||
+        lineIntersectsLine(x1, y1, x2, y2, left, bottom, left, top)
+      );
+    }
+
+    // ---------- MAP ----------
+    const walls = [
+      { x: 180, y: 120, w: 160, h: 24 },
+      { x: 420, y: 90,  w: 220, h: 24 },
+      { x: 650, y: 160, w: 180, h: 24 },
+      { x: 260, y: 260, w: 120, h: 24 },
+      { x: 520, y: 280, w: 200, h: 24 },
+      { x: 120, y: 380, w: 180, h: 24 },
+      { x: 380, y: 420, w: 160, h: 24 },
+      { x: 640, y: 380, w: 180, h: 24 },
+    ];
+
+    function drawWalls() {
+      ctx.fillStyle = "#37474f";
+      for (const w of walls) {
+        ctx.fillRect(w.x, w.y, w.w, w.h);
+      }
+    }
+
+    function circleRectCollide(cx, cy, cr, rect) {
+      const closestX = clamp(cx, rect.x, rect.x + rect.w);
+      const closestY = clamp(cy, rect.y, rect.y + rect.h);
+      const dx = cx - closestX;
+      const dy = cy - closestY;
+      return dx * dx + dy * dy < cr * cr;
+    }
+
+    // ---------- PARTICLES ----------
+    const particles = [];
+    class Particle {
+      constructor(x, y, vx, vy, life, color, size) {
+        this.x = x; this.y = y;
+        this.vx = vx; this.vy = vy;
+        this.life = life;
+        this.maxLife = life;
+        this.color = color;
+        this.size = size;
+      }
+      update(dt) {
+        this.x += this.vx * dt;
+        this.y += this.vy * dt;
+        this.life -= dt;
+      }
+      draw() {
+        const alpha = clamp(this.life / this.maxLife, 0, 1);
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = this.color;
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    function spawnMuzzleFlash(x, y, dir) {
+      for (let i = 0; i < 4; i++) {
+        const ang = dir + randRange(-0.3, 0.3);
+        const speed = randRange(0.2, 0.5);
+        particles.push(new Particle(
+          x, y,
+          Math.cos(ang) * speed,
+          Math.sin(ang) * speed,
+          randRange(0.08, 0.16),
+          "#ffeb3b",
+          randRange(2, 3)
+        ));
+      }
+    }
+
+    function spawnHitSparks(x, y) {
+      for (let i = 0; i < 6; i++) {
+        const ang = randRange(0, Math.PI * 2);
+        const speed = randRange(0.1, 0.4);
+        particles.push(new Particle(
+          x, y,
+          Math.cos(ang) * speed,
+          Math.sin(ang) * speed,
+          randRange(0.15, 0.3),
+          "#ffc107",
+          randRange(1.5, 2.5)
+        ));
+      }
+    }
+
+    // ---------- ENTITIES ----------
+    class Entity {
+      constructor(x, y, r, color) {
+        this.x = x;
+        this.y = y;
+        this.r = r;
+        this.color = color;
+        this.hp = 100;
+        this.maxHp = 100;
+        this.speed = 2;
+        this.dead = false;
+      }
+      drawBase() {
+        ctx.fillStyle = this.color;
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      drawHpBar() {
+        const barW = this.r * 2;
+        const barH = 4;
+        const hpRatio = clamp(this.hp / this.maxHp, 0, 1);
+        ctx.fillStyle = "#000";
+        ctx.fillRect(this.x - this.r, this.y - this.r - 10, barW, barH);
+        ctx.fillStyle = hpRatio > 0.5 ? "#00e676" : hpRatio > 0.25 ? "#ffeb3b" : "#ff5252";
+        ctx.fillRect(this.x - this.r, this.y - this.r - 10, barW * hpRatio, barH);
+      }
+    }
+
+    // ---------- WEAPONS ----------
+    const WEAPONS = {
+      rifle: {
+        name: "Rifle",
+        dmg: 22,
+        fireRate: 0.18,
+        spread: 0.06,
+        bulletSpeed: 0.9,
+        magSize: 30,
+        reloadTime: 1.4
+      },
+      smg: {
+        name: "SMG",
+        dmg: 14,
+        fireRate: 0.08,
+        spread: 0.12,
+        bulletSpeed: 0.85,
+        magSize: 40,
+        reloadTime: 1.6
+      },
+      sniper: {
+        name: "Sniper",
+        dmg: 60,
+        fireRate: 0.9,
+        spread: 0.01,
+        bulletSpeed: 1.2,
+        magSize: 5,
+        reloadTime: 2.2
+      }
+    };
+
+    class Soldier extends Entity {
+      constructor(x, y, r, color) {
+        super(x, y, r, color);
+        this.weaponKey = "rifle";
+        this.weapon = WEAPONS[this.weaponKey];
+        this.mag = this.weapon.magSize;
+        this.reloading = false;
+        this.reloadTimer = 0;
+        this.fireCooldown = 0;
+        this.facing = 0;
+      }
+      switchWeapon(key) {
+        if (!WEAPONS[key]) return;
+        this.weaponKey = key;
+        this.weapon = WEAPONS[key];
+        this.mag = this.weapon.magSize;
+        this.reloading = false;
+        this.reloadTimer = 0;
+        this.fireCooldown = 0;
+      }
+      tryReload() {
+        if (this.reloading || this.mag === this.weapon.magSize) return;
+        this.reloading = true;
+        this.reloadTimer = this.weapon.reloadTime;
+      }
+      updateWeapon(dt) {
+        if (this.fireCooldown > 0) this.fireCooldown -= dt;
+        if (this.reloading) {
+          this.reloadTimer -= dt;
+          if (this.reloadTimer <= 0) {
+            this.reloading = false;
+            this.mag = this.weapon.magSize;
+          }
+        }
+      }
+    }
+
+    class Bullet {
+      constructor(x, y, vx, vy, owner, dmg) {
+        this.x = x;
+        this.y = y;
+        this.vx = vx;
+        this.vy = vy;
+        this.r = 3;
+        this.owner = owner; // "player" or "enemy"
+        this.dmg = dmg;
+        this.dead = false;
+      }
+      update(dt) {
+        this.x += this.vx * dt;
+        this.y += this.vy * dt;
+        if (this.x < 0 || this.x > W || this.y < 0 || this.y > H) {
+          this.dead = true;
+        }
+      }
+      draw() {
+        ctx.fillStyle = this.owner === "player" ? "#ffeb3b" : "#ff7043";
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // ---------- PLAYER ----------
+    const player = new Soldier(140, 160, 14, "#4caf50");
+    player.speed = 2.6;
+
+    // ---------- ENEMIES ----------
+    const enemies = [];
+    let wave = 1;
+    let score = 0;
+
+    function spawnEnemy(x, y) {
+      const e = new Soldier(x, y, 14, "#f44336");
+      e.speed = 1.7;
+      e.weaponKey = Math.random() < 0.2 ? "smg" : "rifle";
+      e.weapon = WEAPONS[e.weaponKey];
+      e.mag = e.weapon.magSize;
+      e.patrolTarget = { x: x + randRange(-80, 80), y: y + randRange(-80, 80) };
+      enemies.push(e);
+    }
+
+    function spawnWave() {
+      const count = 4 + wave * 2;
+      for (let i = 0; i < count; i++) {
+        const side = Math.floor(Math.random() * 4);
+        let x, y;
+        if (side === 0) { x = randRange(40, W - 40); y = 40; }
+        else if (side === 1) { x = randRange(40, W - 40); y = H - 40; }
+        else if (side === 2) { x = 40; y = randRange(40, H - 40); }
+        else { x = W - 40; y = randRange(40, H - 40); }
+        spawnEnemy(x, y);
+      }
+      centerMessage.textContent = `Wave ${wave}`;
+      setTimeout(() => { if (centerMessage.textContent.startsWith("Wave")) centerMessage.textContent = ""; }, 1500);
+    }
+
+    // ---------- BULLETS ----------
+    const bullets = [];
+
+    function shoot(shooter, targetX, targetY, owner) {
+      const w = shooter.weapon;
+      if (shooter.reloading || shooter.fireCooldown > 0 || shooter.mag <= 0) return;
+
+      shooter.mag--;
+      shooter.fireCooldown = w.fireRate;
+
+      const dx = targetX - shooter.x;
+      const dy = targetY - shooter.y;
+      const baseAngle = Math.atan2(dy, dx);
+      const angle = baseAngle + randRange(-w.spread, w.spread);
+      const speed = w.bulletSpeed * 900; // px/s
+      const vx = Math.cos(angle) * speed;
+      const vy = Math.sin(angle) * speed;
+
+      bullets.push(new Bullet(shooter.x, shooter.y, vx, vy, owner, w.dmg));
+      spawnMuzzleFlash(shooter.x + Math.cos(angle) * shooter.r, shooter.y + Math.sin(angle) * shooter.r, angle);
+      shooter.facing = angle;
+    }
+
+    // ---------- MOVEMENT WITH COLLISION ----------
+    function moveWithCollision(entity, dx, dy, dt) {
+      const steps = 4;
+      const stepX = (dx * dt) / steps;
+      const stepY = (dy * dt) / steps;
+      for (let i = 0; i < steps; i++) {
+        entity.x += stepX;
+        if (walls.some(w => circleRectCollide(entity.x, entity.y, entity.r, w))) {
+          entity.x -= stepX;
+        }
+        entity.y += stepY;
+        if (walls.some(w => circleRectCollide(entity.x, entity.y, entity.r, w))) {
+          entity.y -= stepY;
+        }
+        entity.x = clamp(entity.x, entity.r, W - entity.r);
+        entity.y = clamp(entity.y, entity.r, H - entity.r);
+      }
+    }
+
+    // ---------- GAME STATE ----------
+    let lastTime = performance.now();
+    let running = false;
+    let gameOver = false;
+
+    startBtn.addEventListener("click", () => {
+      startOverlay.style.display = "none";
+      resetGame();
+      running = true;
+    });
+
+    function resetGame() {
+      player.x = 140;
+      player.y = 160;
+      player.hp = player.maxHp;
+      player.switchWeapon("rifle");
+      bullets.length = 0;
+      enemies.length = 0;
+      particles.length = 0;
+      wave = 1;
+      score = 0;
+      gameOver = false;
+      spawnWave();
+      centerMessage.textContent = "";
+    }
+
+    // ---------- MINIMAP ----------
+    function drawMinimap() {
+      const mw = 180;
+      const mh = 110;
+      const mx = W - mw - 10;
+      const my = H - mh - 10;
+
+      ctx.save();
+      ctx.globalAlpha = 0.85;
+      ctx.fillStyle = "#000a12";
+      ctx.fillRect(mx, my, mw, mh);
+      ctx.strokeStyle = "#455a64";
+      ctx.strokeRect(mx, my, mw, mh);
+
+      const scaleX = mw / W;
+      const scaleY = mh / H;
+
+      // walls
+      ctx.fillStyle = "#37474f";
+      for (const w of walls) {
+        ctx.fillRect(mx + w.x * scaleX, my + w.y * scaleY, w.w * scaleX, w.h * scaleY);
+      }
+
+      // player
+      ctx.fillStyle = "#00e676";
+      ctx.beginPath();
+      ctx.arc(mx + player.x * scaleX, my + player.y * scaleY, 3, 0, Math.PI * 2);
+      ctx.fill();
+
+      // enemies
+      ctx.fillStyle = "#ff5252";
+      for (const e of enemies) {
+        if (e.dead) continue;
+        ctx.beginPath();
+        ctx.arc(mx + e.x * scaleX, my + e.y * scaleY, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    // ---------- MAIN UPDATE ----------
+    function update(dt) {
+      if (!running) return;
+
+      if (gameOver) return;
+
+      // Player movement
+      let dx = 0, dy = 0;
+      if (keys["w"]) dy -= 1;
+      if (keys["s"]) dy += 1;
+      if (keys["a"]) dx -= 1;
+      if (keys["d"]) dx += 1;
+      const len = Math.hypot(dx, dy) || 1;
+      dx = dx / len * player.speed * 120;
+      dy = dy / len * player.speed * 120;
+      moveWithCollision(player, dx, dy, dt);
+
+      // Player aim
+      const aimDx = mouse.x - player.x;
+      const aimDy = mouse.y - player.y;
+      player.facing = Math.atan2(aimDy, aimDx);
+
+      // Player weapon
+      player.updateWeapon(dt);
+      if (keys["1"]) player.switchWeapon("rifle");
+      if (keys["2"]) player.switchWeapon("smg");
+      if (keys["3"]) player.switchWeapon("sniper");
+      if (keys["r"]) player.tryReload();
+      if (mouse.down) {
+        shoot(player, mouse.x, mouse.y, "player");
+      }
+
+      // Enemies
+      for (const e of enemies) {
+        if (e.dead) continue;
+        e.updateWeapon(dt);
+
+        const d = distance(e, player);
+
+        // simple LOS check
+        let hasLOS = true;
+        for (const w of walls) {
+          if (lineIntersectsRect(e.x, e.y, player.x, player.y, w)) {
+            hasLOS = false;
+            break;
+          }
+        }
+
+        if (d > 40 && d < 420 && hasLOS) {
+          // chase
+          const vx = (player.x - e.x) / d * e.speed * 90;
+          const vy = (player.y - e.y) / d * e.speed * 90;
+          moveWithCollision(e, vx, vy, dt);
+        } else if (e.patrolTarget && d > 200) {
+          // patrol
+          const pd = Math.hypot(e.patrolTarget.x - e.x, e.patrolTarget.y - e.y);
+          if (pd < 10) {
+            e.patrolTarget = {
+              x: clamp(e.x + randRange(-120, 120), 40, W - 40),
+              y: clamp(e.y + randRange(-120, 120), 40, H - 40)
+            };
+          } else {
+            const vx = (e.patrolTarget.x - e.x) / pd * e.speed * 60;
+            const vy = (e.patrolTarget.y - e.y) / pd * e.speed * 60;
+            moveWithCollision(e, vx, vy, dt);
+          }
+        }
+
+        // enemy shooting
+        if (d < 380 && hasLOS) {
+          shoot(e, player.x, player.y, "enemy");
+        }
+      }
+
+      // Bullets
+      for (const b of bullets) {
+        if (b.dead) continue;
+        b.update(dt);
+
+        // hit player
+        if (b.owner === "enemy" && !player.dead) {
+          const d = Math.hypot(b.x - player.x, b.y - player.y);
+          if (d < player.r + b.r) {
+            player.hp -= b.dmg;
+            b.dead = true;
+            spawnHitSparks(b.x, b.y);
+            if (player.hp <= 0) {
+              player.dead = true;
+              gameOver = true;
+              running = false;
+              centerMessage.textContent = "You were defeated. Press F5 to restart.";
+            }
+          }
+        }
+
+        // hit enemies
+        if (b.owner === "player") {
+          for (const e of enemies) {
+            if (e.dead) continue;
+            const d = Math.hypot(b.x - e.x, b.y - e.y);
+            if (d < e.r + b.r) {
+              e.hp -= b.dmg;
+              b.dead = true;
+              spawnHitSparks(b.x, b.y);
+              if (e.hp <= 0) {
+                e.dead = true;
+                score += 10;
+              }
+              break;
+            }
+          }
+        }
+
+        // hit walls
+        if (!b.dead) {
+          for (const w of walls) {
+            if (b.x > w.x && b.x < w.x + w.w && b.y > w.y && b.y < w.y + w.h) {
+              b.dead = true;
+              spawnHitSparks(b.x, b.y);
+              break;
+            }
+          }
+        }
+      }
+
+      // Clean bullets
+      for (let i = bullets.length - 1; i >= 0; i--) {
+        if (bullets[i].dead) bullets.splice(i, 1);
+      }
+
+      // Particles
+      for (let i = particles.length - 1; i >= 0; i--) {
+        particles[i].update(dt);
+        if (particles[i].life <= 0) particles.splice(i, 1);
+      }
+
+      // Wave progression
+      if (enemies.every(e => e.dead) && !gameOver) {
+        wave++;
+        spawnWave();
+      }
+    }
+
+    // ---------- DRAW ----------
+    function draw() {
+      ctx.clearRect(0, 0, W, H);
+
+      // background grid
+      ctx.fillStyle = "#111821";
+      ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = "#1b242f";
+      ctx.lineWidth = 1;
+      for (let x = 0; x < W; x += 50) {
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, H);
+        ctx.stroke();
+      }
+      for (let y = 0; y < H; y += 50) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(W, y);
+        ctx.stroke();
+      }
+
+      drawWalls();
+
+      // player
+      if (!player.dead) {
+        // body
+        player.drawBase();
+        // gun direction
+        ctx.strokeStyle = "#cfd8dc";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(player.x, player.y);
+        ctx.lineTo(
+          player.x + Math.cos(player.facing) * (player.r + 10),
+          player.y + Math.sin(player.facing) * (player.r + 10)
+        );
+        ctx.stroke();
+        player.drawHpBar();
+      }
+
+      // enemies
+      for (const e of enemies) {
+        if (e.dead) continue;
+        e.drawBase();
+        ctx.strokeStyle = "#ffcdd2";
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(e.x, e.y);
+        ctx.lineTo(
+          e.x + Math.cos(e.facing) * (e.r + 8),
+          e.y + Math.sin(e.facing) * (e.r + 8)
+        );
+        ctx.stroke();
+        e.drawHpBar();
+      }
+
+      // bullets
+      for (const b of bullets) b.draw();
+
+      // particles
+      for (const p of particles) p.draw();
+
+      // minimap
+      drawMinimap();
+
+      // UI text
+      const w = player.weapon;
+      const ammoText = player.reloading
+        ? `Reloading...`
+        : `${player.mag}/${w.magSize}`;
+      topBar.textContent =
+        `HP: ${Math.max(0, Math.floor(player.hp))} | ` +
+        `Weapon: ${w.name} | Ammo: ${ammoText} | ` +
+        `Wave: ${wave} | Score: ${score} | ` +
+        `Controls: WASD move · Mouse aim · LMB shoot · 1/2/3 switch · R reload`;
+    }
+
+    // ---------- LOOP ----------
+    function loop(timestamp) {
+      const dt = (timestamp - lastTime) / 1000;
+      lastTime = timestamp;
+      update(dt);
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
